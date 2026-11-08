@@ -19,6 +19,7 @@ export interface StatusEvent {
 
 export interface RequestEvent {
   uuid: string;
+  requestId: string;
   method: string;
   path: string;
   body: string;
@@ -49,7 +50,7 @@ export const start = () => {
       const responseHandler = requestCallbacks.find((c) => c.uuid === event.uuid);
       if (!responseHandler) {
         ExpoHttpServerModule.respond(
-          event.uuid,
+          event.requestId,
           404,
           "Not Found",
           "application/json",
@@ -60,14 +61,23 @@ export const start = () => {
       }
       const response = await responseHandler.callback(event);
       ExpoHttpServerModule.respond(
-        event.uuid,
+        event.requestId,
         response.statusCode || 200,
         response.statusDescription || "OK",
         response.contentType || "application/json",
         response.headers || {},
-        response.body || "{}",
+        response.body ?? "{}",
       );
-    } catch {}
+    } catch {
+      ExpoHttpServerModule.respond(
+        event.requestId,
+        500,
+        "Internal Server Error",
+        "application/json",
+        {},
+        JSON.stringify({ error: "Handler failed" }),
+      );
+    }
   });
   ExpoHttpServerModule.start();
 };
@@ -87,9 +97,14 @@ export const route = (
   ExpoHttpServerModule.route(path, method, uuid);
 };
 
+export interface SetupOptions {
+  loopbackOnly?: boolean;
+}
+
 export const setup = (
   port: number,
   onStatusUpdate?: (event: StatusEvent) => void,
+  options: SetupOptions = {},
 ) => {
   if (onStatusUpdate) {
     emitter.addListener<StatusEvent>("onStatusUpdate", async (event) => {
@@ -98,7 +113,7 @@ export const setup = (
       } catch {}
     });
   }
-  ExpoHttpServerModule.setup(port);
+  ExpoHttpServerModule.setup(port, options.loopbackOnly ?? false);
 };
 
 export const stop = () => {

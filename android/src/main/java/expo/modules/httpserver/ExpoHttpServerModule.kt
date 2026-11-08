@@ -10,6 +10,7 @@ import com.safframework.server.core.http.Request
 import com.safframework.server.core.http.Response
 import org.json.JSONObject
 import java.net.BindException
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class ExpoHttpServerModule : Module() {
@@ -60,8 +61,10 @@ class ExpoHttpServerModule : Module() {
   // rebuilding in that case only adds an unnecessary close/rebind race.
   private var hasBoundSocket = false
   private var configuredPort: Int = 0
+  private var configuredLoopbackOnly = false
   private val routeConfigs = mutableListOf<RouteConfig>()
   private val responses = ConcurrentHashMap<String, SimpleHttpResponse>()
+  private val pendingRequests = ConcurrentHashMap.newKeySet<String>()
   private val onBindFailure: (String) -> Unit = { message ->
     started = false
     hasBoundSocket = false
@@ -75,8 +78,11 @@ class ExpoHttpServerModule : Module() {
     val headers: Map<String, String> = request.headers()
     val params: Map<String, String> = request.params()
     val cookies: Map<String, String> = request.cookies().associate { it.name() to it.value() }
+    val requestId = UUID.randomUUID().toString()
+    pendingRequests.add(requestId)
     sendEvent("onRequest", bundleOf(
       "uuid" to uuid,
+      "requestId" to requestId,
       "method" to request.method().name,
       "path" to request.url(),
       "body" to request.content(),
@@ -85,13 +91,14 @@ class ExpoHttpServerModule : Module() {
       "cookiesJson" to JSONObject(cookies).toString(),
     ))
     val deadline = System.currentTimeMillis() + 30_000
-    while (!responses.containsKey(uuid) && System.currentTimeMillis() < deadline) {
+    while (!responses.containsKey(requestId) && System.currentTimeMillis() < deadline) {
       Thread.sleep(10)
     }
-    val res = responses.remove(uuid) ?: return response
+    pendingRequests.remove(requestId)
+    val res = responses.remove(requestId) ?: return response
     response.setBodyText(res.body)
     response.setStatus(res.statusCode)
-    response.addHeader("Content-Length", "" + res.body.length)
+    response.addHeader("Content-Length", "" + res.body.toByteArray(Charsets.UTF_8).size)
     response.addHeader("Content-Type", res.contentType)
     for ((key, value) in res.headers) {
       response.addHeader(key, value)
@@ -99,10 +106,15 @@ class ExpoHttpServerModule : Module() {
     return response
   }
 
+  private fun buildServer(): Server = AndroidServer.Builder {
+    port { configuredPort }
+    if (configuredLoopbackOnly) {
+      address { "127.0.0.1" }
+    }
+  }.build()
+
   private fun buildServerWithRoutes(): Server {
-    var s: Server = AndroidServer.Builder {
-      port { configuredPort }
-    }.build()
+    var s: Server = buildServer()
     for (route in routeConfigs) {
       s = s.request(HttpMethod.getMethod(route.method), route.path) { request: Request, response: Response ->
         handleRequest(route.uuid, request, response)
@@ -126,15 +138,14 @@ class ExpoHttpServerModule : Module() {
       statusUpdateListeners.remove(onBindFailure)
     }
 
-    Function("setup") { port: Int ->
+    Function("setup") { port: Int, loopbackOnly: Boolean ->
       configuredPort = port
+      configuredLoopbackOnly = loopbackOnly
       server?.close()
       started = false
       hasBoundSocket = false
       routeConfigs.clear()
-      server = AndroidServer.Builder {
-        port { configuredPort }
-      }.build()
+      server = buildServer()
     }
 
     Function("route") { path: String, method: String, uuid: String ->
@@ -185,13 +196,15 @@ class ExpoHttpServerModule : Module() {
       }
     }
 
-    Function("respond") { uuid: String,
+    Function("respond") { requestId: String,
                           statusCode: Int,
                           statusDescription: String,
                           contentType: String,
                           headers: HashMap<String, String>,
                           body: String ->
-      responses[uuid] = SimpleHttpResponse(statusCode, statusDescription, contentType, headers, body);
+      if (pendingRequests.contains(requestId)) {
+        responses[requestId] = SimpleHttpResponse(statusCode, statusDescription, contentType, headers, body);
+      }
     }
 
     Function("stop") {

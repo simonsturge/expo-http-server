@@ -4,7 +4,10 @@ import Criollo
 public class ExpoHttpServerModule: Module {
     private let server = CRHTTPServer()
     private var port: Int?
+    private var loopbackOnly = false
     private var stopped = false
+    private var isListening = false
+    private var foregroundObserver: NSObjectProtocol?
     private var responses = [String: CRResponse]()
     private var bgTaskIdentifier = UIBackgroundTaskIdentifier.invalid
     
@@ -18,32 +21,54 @@ public class ExpoHttpServerModule: Module {
         Function("route", routeHandler)
         Function("respond", respondHandler)
         Function("stop", stopHandler)
+
+        OnDestroy {
+            self.shutdown()
+        }
     }
     
-    private func setupHandler(port: Int) {
+    private func setupHandler(port: Int, loopbackOnly: Bool) {
         self.port = port;
+        self.loopbackOnly = loopbackOnly;
     }
 
     private func startHandler() {
-        NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [unowned self] notification in
-            if (!self.stopped) {
+        if (foregroundObserver == nil) {
+            foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self = self, !self.stopped, !self.isListening else {
+                    return
+                }
                 self.startServer(status: "RESUMED", message: "Server resumed")
             }
         }
         stopped = false;
+        if (isListening) {
+            sendEvent("onStatusUpdate", [
+                "status": "STARTED",
+                "message": "Server started"
+            ])
+            return
+        }
         startServer(status: "STARTED", message: "Server started")
     }
     
     private func routeHandler(path: String, method: String, uuid: String) {
-        server.add(path, block: { (req, res, next) in
+        server.add(path, block: { [weak self] (req, res, next) in
             DispatchQueue.main.async {
+                guard let self = self else {
+                    return
+                }
                 var bodyString = "{}"
-                if let body = req.body, let bodyData = try? JSONSerialization.data(withJSONObject: body) {
+                if let body = req.body,
+                   JSONSerialization.isValidJSONObject(body),
+                   let bodyData = try? JSONSerialization.data(withJSONObject: body) {
                     bodyString = String(data: bodyData, encoding: .utf8) ?? "{}"
                 }
-                self.responses[uuid] = res
+                let requestId = UUID().uuidString
+                self.responses[requestId] = res
                 self.sendEvent("onRequest", [
                     "uuid": uuid,
+                    "requestId": requestId,
                     "method": req.method.toString(),
                     "path": path,
                     "body": bodyString,
@@ -51,47 +76,63 @@ public class ExpoHttpServerModule: Module {
                     "paramsJson": req.query.jsonString,
                     "cookiesJson": req.cookies?.jsonString ?? "{}"
                 ])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    self?.respondHandler(requestId: requestId,
+                                         statusCode: 504,
+                                         statusDescription: "Gateway Timeout",
+                                         contentType: "application/json",
+                                         headers: [:],
+                                         body: "{}")
+                }
             }
         }, recursive: false, method: CRHTTPMethod.fromString(method))
     }
     
-    private func respondHandler(udid: String,
+    private func respondHandler(requestId: String,
                                 statusCode: Int,
                                 statusDescription: String,
                                 contentType: String,
                                 headers: [String: String],
                                 body: String) {
         DispatchQueue.main.async {
-            if let response = self.responses[udid] {
+            if let response = self.responses[requestId] {
                 response.setStatusCode(UInt(statusCode), description: statusDescription)
                 response.setValue(contentType, forHTTPHeaderField: "Content-type")
-                response.setValue("\(body.count)", forHTTPHeaderField: "Content-Length")
+                response.setValue("\(body.utf8.count)", forHTTPHeaderField: "Content-Length")
                 for (key, value) in headers {
                     response.setValue(value, forHTTPHeaderField: key)
                 }
                 response.send(body);
-                self.responses[udid] = nil;
+                self.responses[requestId] = nil;
             }
         }
        
     }
     
     private func stopHandler() {
+        shutdown(status: "STOPPED", message: "Server stopped")
+    }
+
+    private func shutdown(status: String? = nil, message: String? = nil) {
         stopped = true;
-        stopServer(status: "STOPPED", message: "Server stopped")
+        if let observer = foregroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+            foregroundObserver = nil
+        }
+        stopServer(status: status, message: message)
     }
         
     private func startServer(status: String, message: String) {
-        stopServer()
         if let port = port {
             var error: NSError?
-            server.startListening(&error, portNumber: UInt(port))
+            server.startListening(&error, portNumber: UInt(port), interface: loopbackOnly ? "localhost" : nil)
             if (error != nil) {
                 sendEvent("onStatusUpdate", [
                     "status": "ERROR",
                     "message": error?.localizedDescription ?? "Unknown error starting server"
                 ])
             } else {
+                isListening = true
                 beginBackgroundTask()
                 sendEvent("onStatusUpdate", [
                     "status": status,
@@ -108,6 +149,7 @@ public class ExpoHttpServerModule: Module {
     
     private func stopServer(status: String? = nil, message: String? = nil) {
         server.stopListening()
+        isListening = false
         endBackgroundTask()
         if let status = status, let message = message {
             sendEvent("onStatusUpdate", [
@@ -119,8 +161,8 @@ public class ExpoHttpServerModule: Module {
     
     private func beginBackgroundTask() {
         if (bgTaskIdentifier == UIBackgroundTaskIdentifier.invalid) {
-            self.bgTaskIdentifier = UIApplication.shared.beginBackgroundTask(withName: "BgTask", expirationHandler: {
-                self.stopServer(status: "PAUSED", message: "Server paused")
+            self.bgTaskIdentifier = UIApplication.shared.beginBackgroundTask(withName: "BgTask", expirationHandler: { [weak self] in
+                self?.stopServer(status: "PAUSED", message: "Server paused")
             })
         }
     }
@@ -151,6 +193,8 @@ extension CRHTTPMethod {
             return "PUT"
         case .delete:
             return "DELETE"
+        case .options:
+            return "OPTIONS"
         default:
             return "GET"
         }
@@ -165,6 +209,8 @@ extension CRHTTPMethod {
             httpMethod = .put
         case "DELETE":
             httpMethod = .delete
+        case "OPTIONS":
+            httpMethod = .options
         default:
             httpMethod = .get
         }

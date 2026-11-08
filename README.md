@@ -96,6 +96,18 @@ export default function App() {
 
 ```
 
+## Options
+
+`setup` accepts an optional third argument:
+
+```ts
+server.setup(9666, onStatusUpdate, { loopbackOnly: true });
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `loopbackOnly` | `false` | Only accept connections from the device itself (`127.0.0.1`), so other devices on the network can't reach the server. |
+
 ## Running in the background
 **iOS**: When the app is backgrounded the server will inevitably get paused. There is no getting around this. expo-http-server will start a  [background task](https://developer.apple.com/documentation/uikit/uiapplication/1623031-beginbackgroundtask) that should provide a bit more background time, but this will only be ~25 seconds, which could be lowered by Apple in the future. expo-http-server will automatically pause the server when the time runs out, and resume it when the app is resumed.
 
