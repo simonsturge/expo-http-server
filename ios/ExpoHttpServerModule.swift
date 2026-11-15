@@ -2,7 +2,7 @@ import ExpoModulesCore
 import Criollo
 
 public class ExpoHttpServerModule: Module {
-    private let server = CRHTTPServer()
+    private let server = EHSSafeHTTPServer()
     private var port: Int?
     private var loopbackOnly = false
     private var stopped = false
